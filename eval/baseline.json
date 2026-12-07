@@ -1,0 +1,9 @@
+{
+  "recall": {
+    "injection": 0.833333,
+    "sensitive_marking": 0.916667,
+    "secret": 0.9,
+    "pii": 0.75
+  },
+  "benign_false_positives": 1
+}
