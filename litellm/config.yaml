@@ -1,0 +1,40 @@
+# LiteLLM proxy config. Rendered by `python -m gateway.render_config` at container start:
+# models whose `model_info.requires_env` variable is unset/empty are dropped, so cloud models
+# are only exposed when a key is configured.
+model_list:
+  # Local model served by Ollama. Sensitive requests are forced onto this alias.
+  - model_name: local-qwen
+    litellm_params:
+      model: ollama_chat/qwen2.5:0.5b
+      api_base: http://ollama:11434
+
+  # Optional cloud models (enabled only when the key is present).
+  - model_name: cloud-gpt
+    litellm_params:
+      model: openai/gpt-4o-mini
+      api_key: os.environ/OPENAI_API_KEY
+    model_info:
+      requires_env: OPENAI_API_KEY
+
+  - model_name: cloud-claude
+    litellm_params:
+      model: anthropic/claude-3-5-haiku-latest
+      api_key: os.environ/ANTHROPIC_API_KEY
+    model_info:
+      requires_env: ANTHROPIC_API_KEY
+
+guardrails:
+  - guardrail_name: gateway-guard
+    litellm_params:
+      guardrail: gateway.guardrails.GatewayGuardrail
+      mode: [pre_call, post_call]  # post_call only prefixes the UI notice (annotate_responses)
+      default_on: true
+      annotate_responses: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+
+litellm_settings:
+  # Never let LiteLLM silently retry a sensitive (local-only) request on another model.
+  num_retries: 0
+  drop_params: true
