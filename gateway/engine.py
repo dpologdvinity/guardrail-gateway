@@ -7,13 +7,15 @@ request objects and this engine.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from gateway.detectors import Finding, injection_score, scan_text
+from gateway.payload import Item, UnsupportedRequest, extract
 from gateway.policy import Action, Category, Policy
 
 Message = dict[str, Any]
@@ -37,7 +39,9 @@ class Decision:
         redactions: Number of redacted spans.
         injection_score: Heuristic injection score (distinct-rule weight sum).
         classifier_score: Classifier probability if the classifier ran, else ``None``.
-        messages: The (possibly redacted) messages to forward. A copy; input is untouched.
+        texts: The (possibly redacted) text of every scanned item, in item order.
+        messages: Only for the message-list convenience API (:func:`evaluate`): the
+            (possibly redacted) messages. A copy; the input is untouched.
         error: Set when the guardrail itself failed; ``action`` then follows ``fail_mode``.
     """
 
@@ -51,26 +55,45 @@ class Decision:
     redactions: int = 0
     injection_score: int = 0
     classifier_score: float | None = None
+    texts: tuple[str, ...] = ()
     messages: Sequence[Message] = ()
     error: str | None = None
 
 
-# A "slot" is one scannable string: (message index, part index or None, text).
-_Slot = tuple[int, int | None, str]
+#: At most this many grey-zone messages are sent to the LLM classifier per request (latest
+#: first), bounding latency and cost.
+MAX_CLASSIFIER_CALLS = 4
 
 
-def _slots(messages: Sequence[Message]) -> list[_Slot]:
-    """Collect every text string in ``messages`` (plain content and text parts)."""
-    slots: list[_Slot] = []
-    for mi, msg in enumerate(messages):
-        content = msg.get("content")
-        if isinstance(content, str):
-            slots.append((mi, None, content))
-        elif isinstance(content, list):
-            for pi, part in enumerate(content):
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    slots.append((mi, pi, part["text"]))
-    return slots
+def injection_scope(items: Sequence[Item], policy: Policy) -> list[bool]:
+    """Decide which items are scored by the injection heuristics.
+
+    * ``user`` and ``tool`` items of the **current turn** (after the last assistant item) are
+      scored. Earlier turns were scored when they were sent; chat UIs such as OpenWebUI resend
+      the whole history on every call, so re-scoring it would make one blocked message poison
+      every later turn.
+    * ``assistant`` items are scored wherever they appear: a client-supplied assistant turn is
+      attacker-controlled (forged history), not trusted model output.
+    * ``system`` items are not scored unless ``injection.score_system_prompts`` is set,
+      because operator prompts legitimately say "never reveal your system prompt".
+
+    Args:
+        items: Extracted items in conversation order.
+        policy: The active policy.
+
+    Returns:
+        One flag per item.
+    """
+    last_assistant = max((i for i, it in enumerate(items) if it.role == "assistant"), default=-1)
+    flags: list[bool] = []
+    for i, item in enumerate(items):
+        if item.role == "assistant":
+            flags.append(True)
+        elif item.role == "system":
+            flags.append(policy.injection.score_system_prompts)
+        else:
+            flags.append(i > last_assistant)
+    return flags
 
 
 def _merge_spans(findings: Sequence[Finding]) -> list[tuple[int, int, str]]:
@@ -99,42 +122,34 @@ def _redact_text(text: str, findings: Sequence[Finding]) -> tuple[str, int]:
     return "".join(out), len(spans)
 
 
-def _set_slot(messages: list[Message], slot: _Slot, new_text: str) -> None:
-    """Write ``new_text`` into the message slot (``messages`` must be a private copy)."""
-    mi, pi, _ = slot
-    if pi is None:
-        messages[mi]["content"] = new_text
-    else:
-        messages[mi]["content"][pi]["text"] = new_text
-
-
 def _build(
-    messages: Sequence[Message],
-    per_slot: list[tuple[_Slot, list[Finding]]],
+    items: Sequence[Item],
+    per_item: list[list[Finding]],
     policy: Policy,
     classifier_score: float | None = None,
 ) -> Decision:
     """Apply the policy to scanned findings and produce the final decision."""
-    all_findings = [f for _, fs in per_slot for f in fs]
-    score = injection_score(all_findings)
+    # Injection findings count per message, and only once that message's own score reaches
+    # the threshold (so one old or unrelated message cannot add weight to another).
+    top_score = 0
+    effective: list[list[Finding]] = []
+    for fs in per_item:
+        score = injection_score(fs)
+        top_score = max(top_score, score)
+        effective.append(
+            [
+                f
+                for f in fs
+                if f.category is not Category.INJECTION or score >= policy.injection.threshold
+            ]
+        )
 
-    # Injection findings only count once the combined score reaches the threshold.
-    effective: list[tuple[_Slot, list[Finding]]] = []
-    for slot, fs in per_slot:
-        kept = [
-            f
-            for f in fs
-            if f.category is not Category.INJECTION or score >= policy.injection.threshold
-        ]
-        effective.append((slot, kept))
-
-    out_messages = copy.deepcopy(list(messages))
+    texts: list[str] = []
     actions: set[Action] = {Action.ALLOW}
     cats: set[str] = set()
     counts: Counter[str] = Counter()
     redactions = 0
-
-    for slot, fs in effective:
+    for item, fs in zip(items, effective, strict=True):
         to_redact: list[Finding] = []
         for f in fs:
             action = policy.action_for(f.category, f.rule)
@@ -144,9 +159,11 @@ def _build(
             if action is Action.REDACT:
                 to_redact.append(f)
         if to_redact:
-            new_text, n = _redact_text(slot[2], to_redact)
-            _set_slot(out_messages, slot, new_text)
+            new_text, n = _redact_text(item.text, to_redact)
+            texts.append(new_text)
             redactions += n
+        else:
+            texts.append(item.text)
 
     top = max(actions, key=lambda a: a.severity)
     block = top is Action.BLOCK
@@ -159,33 +176,38 @@ def _build(
         rules=tuple(sorted(counts)),
         rule_counts=dict(counts),
         redactions=0 if block else redactions,
-        injection_score=score,
+        injection_score=top_score,
         classifier_score=classifier_score,
-        messages=out_messages,
+        texts=tuple(texts),
     )
 
 
-def _scan(messages: Sequence[Message]) -> list[tuple[_Slot, list[Finding]]]:
-    """Scan every slot; assistant-role text skips injection heuristics."""
-    result: list[tuple[_Slot, list[Finding]]] = []
-    for slot in _slots(messages):
-        role = messages[slot[0]].get("role")
-        result.append((slot, scan_text(slot[2], include_injection=role != "assistant")))
-    return result
+def _scan(items: Sequence[Item], policy: Policy) -> list[list[Finding]]:
+    """Run every detector over every item (CPU-bound; run in a worker thread when async)."""
+    scope = injection_scope(items, policy)
+    return [
+        scan_text(item.text, include_injection=scoped)
+        for item, scoped in zip(items, scope, strict=True)
+    ]
 
 
-def _failure(messages: Sequence[Message], policy: Policy, error: str) -> Decision:
+def failure(items: Sequence[Item], policy: Policy, error: str) -> Decision:
     """Build the decision used when the guardrail cannot evaluate a request."""
     if policy.fail_mode == "closed":
-        return Decision(action=Action.BLOCK, block=True, messages=[], error=error)
-    return Decision(action=Action.ALLOW, messages=list(messages), error=error)
+        return Decision(action=Action.BLOCK, block=True, error=error)
+    return Decision(action=Action.ALLOW, texts=tuple(i.text for i in items), error=error)
 
 
-def evaluate(messages: Sequence[Message], policy: Policy) -> Decision:
-    """Evaluate a chat request synchronously (heuristics only, no LLM classifier).
+def _too_large(items: Sequence[Item], policy: Policy) -> bool:
+    """Return True if the combined text exceeds ``policy.max_scan_chars``."""
+    return sum(len(i.text) for i in items) > policy.max_scan_chars
+
+
+def evaluate_items(items: Sequence[Item], policy: Policy) -> Decision:
+    """Evaluate extracted items synchronously (heuristics only, no LLM classifier).
 
     Args:
-        messages: OpenAI-style chat messages. They are never mutated.
+        items: Scannable strings in conversation order (see :mod:`gateway.payload`).
         policy: The active policy.
 
     Returns:
@@ -193,12 +215,86 @@ def evaluate(messages: Sequence[Message], policy: Policy) -> Decision:
         ``policy.fail_mode`` and ``error`` is set.
     """
     try:
-        total = sum(len(s[2]) for s in _slots(messages))
-        if total > policy.max_scan_chars:
-            return _failure(messages, policy, "input_exceeds_max_scan_chars")
-        return _build(messages, _scan(messages), policy)
+        if _too_large(items, policy):
+            return failure(items, policy, "input_exceeds_max_scan_chars")
+        return _build(items, _scan(items, policy), policy)
     except Exception as exc:
-        return _failure(messages, policy, f"{type(exc).__name__}")
+        return failure(items, policy, type(exc).__name__)
+
+
+async def evaluate_items_async(
+    items: Sequence[Item],
+    policy: Policy,
+    classifier: InjectionClassifier | None = None,
+) -> Decision:
+    """Evaluate items without blocking the event loop, consulting the optional classifier.
+
+    The regex scan runs in a worker thread. The classifier is consulted only for messages
+    whose heuristic score is above zero but below the threshold (the grey zone), newest
+    first and at most :data:`MAX_CLASSIFIER_CALLS` of them.
+
+    Args:
+        items: Scannable strings in conversation order.
+        policy: The active policy.
+        classifier: Async callable returning an injection probability, or ``None``.
+
+    Returns:
+        The :class:`Decision`. Classifier errors follow ``policy.fail_mode``.
+    """
+    try:
+        if _too_large(items, policy):
+            return failure(items, policy, "input_exceeds_max_scan_chars")
+        per_item = await asyncio.to_thread(_scan, items, policy)
+        cscore: float | None = None
+        if classifier is not None and policy.injection.classifier.enabled:
+            grey = [
+                i
+                for i, fs in enumerate(per_item)
+                if 0 < injection_score(fs) < policy.injection.threshold
+            ]
+            for i in reversed(grey[-MAX_CLASSIFIER_CALLS:]):
+                score = await classifier(items[i].text)
+                cscore = score if cscore is None else max(cscore, score)
+                if score >= policy.injection.classifier.threshold:
+                    # Promote to a full-strength finding so the normal policy path applies.
+                    promoted = Finding(
+                        Category.INJECTION, "llm_classifier", 0, 0, policy.injection.threshold
+                    )
+                    per_item[i].append(promoted)
+        return _build(items, per_item, policy, classifier_score=cscore)
+    except Exception as exc:
+        return failure(items, policy, type(exc).__name__)
+
+
+def _with_messages(
+    decision: Decision, body: dict[str, Any], apply: Callable[[Sequence[str]], None]
+) -> Decision:
+    """Attach the redacted ``messages`` to a decision from the message-list API."""
+    if decision.block:
+        return decision
+    if decision.texts:
+        apply(decision.texts)
+    return replace(decision, messages=body["messages"])
+
+
+def evaluate(messages: Sequence[Message], policy: Policy) -> Decision:
+    """Evaluate an OpenAI-style message list synchronously (heuristics only).
+
+    Convenience wrapper over :func:`evaluate_items` used by tests and the offline eval.
+
+    Args:
+        messages: Chat messages. They are never mutated.
+        policy: The active policy.
+
+    Returns:
+        The :class:`Decision`, with redacted copies in ``messages``.
+    """
+    body: dict[str, Any] = {"messages": copy.deepcopy(list(messages))}
+    try:
+        ex = extract(body, "completion")
+    except UnsupportedRequest as exc:
+        return failure([], policy, exc.reason)
+    return _with_messages(evaluate_items(ex.items, policy), body, ex.apply)
 
 
 async def evaluate_async(
@@ -206,50 +302,11 @@ async def evaluate_async(
     policy: Policy,
     classifier: InjectionClassifier | None = None,
 ) -> Decision:
-    """Evaluate a request, consulting the optional LLM classifier for grey-zone injections.
-
-    The classifier is consulted only when the heuristic score is above zero but below the
-    threshold, which keeps latency and cost off the common path.
-
-    Args:
-        messages: OpenAI-style chat messages. They are never mutated.
-        policy: The active policy.
-        classifier: Async callable returning an injection probability for a text, or ``None``.
-
-    Returns:
-        The :class:`Decision`. Classifier errors follow ``policy.fail_mode``.
-    """
+    """Async variant of :func:`evaluate` that also consults the optional classifier."""
+    body: dict[str, Any] = {"messages": copy.deepcopy(list(messages))}
     try:
-        total = sum(len(s[2]) for s in _slots(messages))
-        if total > policy.max_scan_chars:
-            return _failure(messages, policy, "input_exceeds_max_scan_chars")
-        scanned = _scan(messages)
-        all_findings = [f for _, fs in scanned for f in fs]
-        score = injection_score(all_findings)
-        grey = 0 < score < policy.injection.threshold
-        cscore: float | None = None
-        if classifier is not None and policy.injection.classifier.enabled and grey:
-            user_text = "\n".join(
-                s[2] for s, _ in scanned if messages[s[0]].get("role") != "assistant"
-            )
-            cscore = await classifier(user_text)
-            if cscore >= policy.injection.classifier.threshold:
-                # Promote to a full-strength finding so the normal policy path applies.
-                slot0 = scanned[0][0] if scanned else (0, None, "")
-                scanned.append(
-                    (
-                        slot0,
-                        [
-                            Finding(
-                                Category.INJECTION,
-                                "llm_classifier",
-                                0,
-                                0,
-                                policy.injection.threshold,
-                            )
-                        ],
-                    )
-                )
-        return _build(messages, scanned, policy, classifier_score=cscore)
-    except Exception as exc:
-        return _failure(messages, policy, f"{type(exc).__name__}")
+        ex = extract(body, "acompletion")
+    except UnsupportedRequest as exc:
+        return failure([], policy, exc.reason)
+    decision = await evaluate_items_async(ex.items, policy, classifier)
+    return _with_messages(decision, body, ex.apply)
