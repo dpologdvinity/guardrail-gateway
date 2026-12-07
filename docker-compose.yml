@@ -72,6 +72,7 @@ services:
       GATEWAY_POLICY: /app/gateway/policy.yaml
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
       LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?set LITELLM_SALT_KEY in .env}
+      GATEWAY_NOTICE_SECRET: ${GATEWAY_NOTICE_SECRET:?set GATEWAY_NOTICE_SECRET in .env}
       DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD}@db:5432/litellm
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
@@ -99,14 +100,41 @@ services:
       start_period: 60s
     restart: unless-stopped
 
+  # One-shot: uses the master key once to register the scoped virtual key OpenWebUI runs on
+  # (model routes only, explicit model allow-list, cannot change or disable guardrails).
+  # Idempotent; see gateway/mint_key.py.
+  key-init:
+    image: docker.litellm.ai/berriai/litellm:v1.112.2
+    entrypoint: ["python", "-m", "gateway.mint_key"]
+    environment:
+      PYTHONPATH: /app
+      LITELLM_URL: http://litellm:4000
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+      OPENWEBUI_LITELLM_KEY: ${OPENWEBUI_LITELLM_KEY:?set OPENWEBUI_LITELLM_KEY in .env}
+    volumes:
+      - ./gateway:/app/gateway:ro
+      - rendered-config:/rendered:ro
+    depends_on:
+      litellm:
+        condition: service_healthy
+    restart: "no"
+
   open-webui:
     image: ghcr.io/open-webui/open-webui:v0.13.5
     environment:
-      # Everything goes through the gateway: LiteLLM's OpenAI-compatible endpoint is the only
-      # backend, and the direct Ollama connection is disabled so it cannot be used to bypass it.
+      # Chat traffic goes through the gateway: LiteLLM's OpenAI-compatible endpoint is the only
+      # configured backend, and the direct Ollama connection is disabled. OpenWebUI holds a
+      # scoped virtual key (see key-init), never the master key. An OpenWebUI admin can still
+      # add other connections in the UI; block egress at the network layer to prevent that.
       OPENAI_API_BASE_URL: http://litellm:4000/v1
-      OPENAI_API_KEY: ${LITELLM_MASTER_KEY}
+      OPENAI_API_KEY: ${OPENWEBUI_LITELLM_KEY:?set OPENWEBUI_LITELLM_KEY in .env}
       ENABLE_OLLAMA_API: "false"
+      # Environment wins over settings saved in the OpenWebUI database, so a stale connection
+      # (for example one that still holds an old key) cannot survive a restart.
+      ENABLE_PERSISTENT_CONFIG: "false"
+      # Forward X-OpenWebUI-User-Id/-Role/-Chat-Id so the audit log can attribute requests.
+      ENABLE_FORWARD_USER_INFO_HEADERS: "true"
+      GATEWAY_NOTICE_SECRET: ${GATEWAY_NOTICE_SECRET:?set GATEWAY_NOTICE_SECRET in .env}
       WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY:?set WEBUI_SECRET_KEY in .env}
     volumes:
       - open-webui-data:/app/backend/data
@@ -115,6 +143,8 @@ services:
     depends_on:
       litellm:
         condition: service_healthy
+      key-init:
+        condition: service_completed_successfully
     restart: unless-stopped
 
 volumes:
