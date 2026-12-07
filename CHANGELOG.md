@@ -5,6 +5,24 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Policy load errors now stop the proxy (`RuntimeError`); previously a typo started it with no guardrail.
+- OpenWebUI uses a scoped virtual key minted by a one-shot `key-init` step, not the master key.
+- The hidden response notice is opt-in, anchored at the start of the reply and HMAC-signed.
+
+### Fixed
+
+- Quadratic regex behaviour on newline-heavy input; scanning moved off the event loop.
+- Non-`messages` requests (Responses, completions, Anthropic, tool-call arguments) are now scanned; unknown call types fail closed.
+- Injection scoring is per message; system prompts and old turns no longer block later turns; assistant turns are scored.
+- Missed markings (`UNCLASSIFIED//FOUO`, `U//FOUO`, bare `TOP SECRET`, title case, fullwidth, zero-width evasions).
+
+### Changed
+
+- Unknown `rule_overrides` keys are rejected; local routing disables fallbacks; card detection checks issuer prefixes.
+- The eval reports a held-out set separately with Wilson intervals and gates on cross-category false positives; `--live` defaults to the local alias.
+
 ### Added
 
 - LiteLLM `CustomGuardrail` with policy-driven block, redact and force-local routing.

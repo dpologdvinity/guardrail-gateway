@@ -20,8 +20,12 @@ docker compose --env-file .env.example config -q
 
 ## Changing detectors or policy
 
-1. Add a labelled case to `eval/cases.json` first (use `{{fake:name}}` placeholders from
-   `eval/fakes.py` for credentials and PII; never commit secret-shaped literals).
+1. Add a labelled case to `eval/cases.json` first (the dev set; it informs the rules).
+   `eval/heldout.json` is the separate held-out set: add to it when you find a new failure
+   mode, but do not tune detectors against it case by case, or it stops being held out.
+   Both sets accept `text` (one user message) or a full `messages` conversation.
+   Use `{{fake:name}}` placeholders from `eval/fakes.py` for credentials and PII; never commit
+   secret-shaped literals.
 2. Change the detector or policy.
 3. Regenerate the report and, only if recall or false positives genuinely improved, the baseline:
    `python -m eval.run_eval --out eval/results.md --update-baseline`.
