@@ -53,6 +53,11 @@ def build_audit_record(
     input_chars: int,
     latency_ms: float,
     fail_mode: str,
+    call_type: str | None = None,
+    end_user_id: str | None = None,
+    end_user_role: str | None = None,
+    chat_id: str | None = None,
+    key_alias: str | None = None,
 ) -> dict[str, Any]:
     """Build the audit record for one decision. Contains no request content.
 
@@ -63,10 +68,16 @@ def build_audit_record(
         requested_model: Model alias the client asked for.
         routed_model: Model alias actually used after routing (``None`` if blocked).
         user_id: Authenticated LiteLLM user id, if any.
-        message_count: Number of messages in the request.
+        message_count: Number of text items scanned (messages, parts-owning fields, ...).
         input_chars: Total characters scanned (a size, not content).
         latency_ms: Time spent in the guardrail.
         fail_mode: ``closed`` or ``open`` at decision time.
+        call_type: LiteLLM call type of the request.
+        end_user_id: Opaque end-user id forwarded by the UI (OpenWebUI ``X-OpenWebUI-User-Id``).
+            Only trustworthy when the calling key is private to that UI.
+        end_user_role: End-user role forwarded by the UI (``user``/``admin``).
+        chat_id: Opaque conversation id forwarded by the UI.
+        key_alias: Alias of the LiteLLM virtual key that made the call.
 
     Returns:
         A JSON-serialisable dict.
@@ -76,6 +87,11 @@ def build_audit_record(
         "event": "guardrail_decision",
         "request_id": request_id,
         "user_id": user_id,
+        "key_alias": key_alias,
+        "end_user_id": end_user_id,
+        "end_user_role": end_user_role,
+        "chat_id": chat_id,
+        "call_type": call_type,
         "policy_version": policy_version,
         "action": decision.action.value,
         "categories": list(decision.categories),

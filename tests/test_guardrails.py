@@ -19,9 +19,10 @@ from litellm.types.utils import (
 )
 
 from eval.fakes import expand
-from gateway.guardrails import NOTICE_PREFIX, GatewayGuardrail
+from gateway.guardrails import GatewayGuardrail
+from gateway.notice import NOTICE_PREFIX, parse_notice
 from gateway.policy import Policy
-from openwebui.filters.sensitivity_banner import extract_notice
+from tests.conftest import NOTICE_KEY
 
 POLICY_FILE = Path(__file__).parent.parent / "gateway" / "policy.yaml"
 
@@ -34,11 +35,20 @@ def make_guard(tmp_path: Path, extra: str = "", **kwargs: Any) -> GatewayGuardra
     )
 
 
-async def call(guard: GatewayGuardrail, text: str, model: str = "cloud-gpt") -> dict[str, Any]:
+OPT_IN = {"proxy_server_request": {"headers": {"x-guardrail-notice": "1"}}}
+
+
+async def call(
+    guard: GatewayGuardrail,
+    text: str,
+    model: str = "cloud-gpt",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     data: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": text}],
         "litellm_call_id": "call-1",
+        **(extra or {}),
     }
     out = await guard.async_pre_call_hook(
         UserAPIKeyAuth(user_id="u1"), DualCache(), data, "acompletion"
@@ -130,31 +140,31 @@ def first_content(response: ModelResponse) -> str | None:
 
 async def test_notice_added_to_non_streaming_response(tmp_path: Path) -> None:
     guard = make_guard(tmp_path, annotate_responses=True)
-    data = await call(guard, "NOFORN\nhi")
+    data = await call(guard, "NOFORN\nhi", extra=OPT_IN)
     out = await guard.async_post_call_success_hook(data, UserAPIKeyAuth(), model_response("answer"))
     assert isinstance(out, ModelResponse)
     content = first_content(out) or ""
     assert content.startswith(NOTICE_PREFIX)
-    notice, cleaned = extract_notice(content)
+    notice, cleaned = parse_notice(content, NOTICE_KEY)
     assert notice is not None and notice["route_local"] is True and cleaned == "answer"
 
 
 async def test_no_notice_for_clean_request_or_when_disabled(tmp_path: Path) -> None:
     guard = make_guard(tmp_path, annotate_responses=True)
-    clean = await call(guard, "hello")
+    clean = await call(guard, "hello", extra=OPT_IN)
     response = model_response("answer")
     await guard.async_post_call_success_hook(clean, UserAPIKeyAuth(), response)
     assert first_content(response) == "answer"
 
     quiet = make_guard(tmp_path)  # annotate_responses defaults to False
-    flagged = await call(quiet, "NOFORN\nhi")
+    flagged = await call(quiet, "NOFORN\nhi", extra=OPT_IN)
     await quiet.async_post_call_success_hook(flagged, UserAPIKeyAuth(), response)
     assert first_content(response) == "answer"
 
 
 async def test_notice_added_to_first_stream_chunk_only(tmp_path: Path) -> None:
     guard = make_guard(tmp_path, annotate_responses=True)
-    data = await call(guard, "NOFORN\nhi")
+    data = await call(guard, "NOFORN\nhi", extra=OPT_IN)
 
     async def upstream() -> AsyncIterator[ModelResponseStream]:
         for piece in ("", "he", "llo"):
@@ -173,7 +183,7 @@ async def test_notice_added_to_first_stream_chunk_only(tmp_path: Path) -> None:
 
 async def test_odd_response_shape_never_breaks_the_call(tmp_path: Path) -> None:
     guard = make_guard(tmp_path, annotate_responses=True)
-    data = await call(guard, "NOFORN\nhi")
+    data = await call(guard, "NOFORN\nhi", extra=OPT_IN)
     weird = ModelResponse(choices=[])
     assert await guard.async_post_call_success_hook(data, UserAPIKeyAuth(), weird) is weird
 

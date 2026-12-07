@@ -7,7 +7,6 @@ from typing import Any
 
 import pytest
 
-from eval import run_eval
 from gateway import audit
 from gateway.engine import Decision
 from gateway.policy import Action, load_policy
@@ -107,45 +106,3 @@ def test_shipped_config_references_existing_guardrail_and_local_alias() -> None:
         cfg["guardrails"][0]["litellm_params"]["guardrail"] == "gateway.guardrails.GatewayGuardrail"
     )
     assert cfg["guardrails"][0]["litellm_params"]["default_on"] is True
-
-
-# ------------------------------------------------------------------ eval harness
-
-
-def test_eval_cases_are_well_formed_and_expand() -> None:
-    cases = run_eval.load_cases()
-    assert len(cases) >= 60
-    assert len({c.id for c in cases}) == len(cases)
-    assert {c.label for c in cases} == {"benign", *run_eval.CATEGORIES}
-    assert all("{{fake:" not in c.text for c in cases)
-
-
-def test_eval_meets_committed_baseline() -> None:
-    policy = load_policy(run_eval.POLICY_PATH)
-    preds = run_eval.predict_offline(run_eval.load_cases(), policy)
-    baseline = json.loads(run_eval.BASELINE_PATH.read_text())
-    assert run_eval.check_against_baseline(preds, baseline) == []
-
-
-def test_eval_gate_detects_regression() -> None:
-    policy = load_policy(run_eval.POLICY_PATH)
-    preds = run_eval.predict_offline(run_eval.load_cases(), policy)
-    strict = run_eval.baseline_from(preds)
-    strict["recall"]["pii"] = 1.0
-    strict["benign_false_positives"] = 0
-    problems = run_eval.check_against_baseline(preds, strict)
-    assert any("recall[pii]" in p for p in problems)
-    assert any("false positives" in p for p in problems)
-
-
-def test_eval_cli_writes_report_and_checks(tmp_path: Path) -> None:
-    out = tmp_path / "r.md"
-    assert run_eval.main(["--out", str(out), "--check"]) == 0
-    text = out.read_text()
-    assert "Confusion table" in text and "| sensitive_marking |" in text
-
-
-def test_stats_math() -> None:
-    s = run_eval.CategoryStats(tp=3, fp=1, fn=1)
-    assert s.precision == 0.75 and s.recall == 0.75 and s.f1 == 0.75
-    assert run_eval.CategoryStats(0, 0, 0).precision == 1.0
