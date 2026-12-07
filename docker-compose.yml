@@ -1,0 +1,124 @@
+# One-command stack: OpenWebUI -> LiteLLM (guardrail) -> Ollama / optional cloud, Postgres for
+# LiteLLM keys and spend. Usage: cp .env.example .env && edit secrets && docker compose up -d
+#
+# All published ports bind to localhost only. Image tags are pinned; bump them deliberately.
+name: guardrail-gateway
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: litellm
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U litellm -d litellm"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama:0.40.21
+    volumes:
+      - ollama-data:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+    restart: unless-stopped
+
+  # One-shot init step: pulls the tiny local model, then exits. The tag must match
+  # litellm/config.yaml (model: ollama_chat/qwen2.5:0.5b).
+  ollama-pull:
+    image: ollama/ollama:0.40.21
+    entrypoint: ["ollama", "pull", "qwen2.5:0.5b"]
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+
+  # One-shot: drops optional cloud models whose API key is empty (see gateway/render_config.py).
+  # Runs as root so it can write the shared volume; LiteLLM mounts the result read-only.
+  config-render:
+    image: docker.litellm.ai/berriai/litellm:v1.112.2
+    user: "0"
+    entrypoint:
+      - python
+      - -m
+      - gateway.render_config
+      - /src/config.yaml
+      - /rendered/config.yaml
+    environment:
+      PYTHONPATH: /app
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - ./gateway:/app/gateway:ro
+      - ./litellm/config.yaml:/src/config.yaml:ro
+      - rendered-config:/rendered
+    restart: "no"
+
+  litellm:
+    image: docker.litellm.ai/berriai/litellm:v1.112.2
+    command: ["--config", "/rendered/config.yaml", "--port", "4000"]
+    environment:
+      PYTHONPATH: /app
+      GATEWAY_POLICY: /app/gateway/policy.yaml
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?set LITELLM_SALT_KEY in .env}
+      DATABASE_URL: postgresql://litellm:${POSTGRES_PASSWORD}@db:5432/litellm
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    volumes:
+      - ./gateway:/app/gateway:ro
+      - rendered-config:/rendered:ro
+    ports:
+      - "127.0.0.1:4000:4000"
+    depends_on:
+      db:
+        condition: service_healthy
+      config-render:
+        condition: service_completed_successfully
+      ollama-pull:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://localhost:4000/health/liveliness')
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 60s
+    restart: unless-stopped
+
+  open-webui:
+    image: ghcr.io/open-webui/open-webui:v0.13.5
+    environment:
+      # Everything goes through the gateway: LiteLLM's OpenAI-compatible endpoint is the only
+      # backend, and the direct Ollama connection is disabled so it cannot be used to bypass it.
+      OPENAI_API_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY: ${LITELLM_MASTER_KEY}
+      ENABLE_OLLAMA_API: "false"
+      WEBUI_SECRET_KEY: ${WEBUI_SECRET_KEY:?set WEBUI_SECRET_KEY in .env}
+    volumes:
+      - open-webui-data:/app/backend/data
+    ports:
+      - "127.0.0.1:3000:8080"
+    depends_on:
+      litellm:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  ollama-data:
+  rendered-config:
+  open-webui-data:
