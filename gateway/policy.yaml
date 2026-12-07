@@ -1,0 +1,36 @@
+# Guardrail policy for the gateway. Validated by gateway/policy.py (unknown keys are rejected).
+#
+# Actions: allow (log only) | redact | route_local | block
+version: "2026-12-01"
+
+# closed: if the guardrail itself errors (or input is too large to scan), block the request.
+# open:   let the request through unscanned (still audited). Use only for non-sensitive pilots.
+fail_mode: closed
+
+actions:
+  injection: block              # prompt-injection heuristics (+ optional classifier)
+  sensitive_marking: route_local # document control markings: never leave the local model
+  secret: redact                # API keys / tokens: replaced with [REDACTED:<rule>]
+  pii: redact                   # SSNs, payment cards
+
+# Individual rules can be stricter (or looser) than their category.
+rule_overrides:
+  private_key: block
+
+injection:
+  threshold: 3
+  classifier:
+    enabled: false              # needs a local model; see README "Optional LLM classifier"
+    model: ollama_chat/qwen2.5:0.5b
+    api_base: http://ollama:11434
+    timeout_s: 10
+    threshold: 0.7
+
+routing:
+  local_model: local-qwen       # alias in litellm/config.yaml
+
+audit:
+  enabled: true
+  file: null                    # e.g. /var/log/gateway/audit.jsonl in addition to stdout
+
+max_scan_chars: 1000000
