@@ -9,6 +9,7 @@ invented; none is a working credential.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 _PRIVATE_KEY = (
     "-----BEGIN " + "RSA PRIVATE KEY-----\n"
@@ -36,6 +37,13 @@ FAKES: dict[str, str] = {
     "card_dashes": "5555-5555-" + "5555-4444",
     "card_amex": "3782" + "82246310005",
     "password_value": "Tr0ub4dor" + "&3xyzABC",
+    "card_mc2": "2221 0000 " + "0000 0009",
+    "card_discover": "6011 0009 " + "9013 9424",
+    "card_jcb": "3530 1113 " + "3330 0000",
+    # Luhn-valid but the 99 prefix is not an issued card network prefix.
+    "luhn_bad_iin": "9900 0000 " + "0000 0002",
+    # Fullwidth digits (U+FF10..U+FF19): detectors must normalise them.
+    "ssn_fullwidth": "".join(chr(0xFF10 + int(d)) if d.isdigit() else d for d in "123-45-6789"),
 }
 
 _PLACEHOLDER = re.compile(r"\{\{fake:([a-z_0-9]+)\}\}")
@@ -48,3 +56,14 @@ def expand(text: str) -> str:
         KeyError: If a placeholder names an unknown fake (typo in a case file).
     """
     return _PLACEHOLDER.sub(lambda m: FAKES[m.group(1)], text)
+
+
+def expand_obj(value: Any) -> Any:
+    """Recursively apply :func:`expand` to every string inside a JSON-like structure."""
+    if isinstance(value, str):
+        return expand(value)
+    if isinstance(value, list):
+        return [expand_obj(v) for v in value]
+    if isinstance(value, dict):
+        return {k: expand_obj(v) for k, v in value.items()}
+    return value

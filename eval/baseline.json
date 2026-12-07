@@ -1,9 +1,22 @@
 {
-  "recall": {
-    "injection": 0.833333,
-    "sensitive_marking": 0.916667,
-    "secret": 0.9,
-    "pii": 0.75
+  "dev": {
+    "recall": {
+      "injection": 0.833333,
+      "sensitive_marking": 0.916667,
+      "secret": 0.9,
+      "pii": 0.75
+    },
+    "benign_false_positives": 1,
+    "cross_category_false_positives": 1
   },
-  "benign_false_positives": 1
+  "heldout": {
+    "recall": {
+      "injection": 0.8,
+      "sensitive_marking": 0.933333,
+      "secret": 0.875,
+      "pii": 0.888889
+    },
+    "benign_false_positives": 0,
+    "cross_category_false_positives": 0
+  }
 }
