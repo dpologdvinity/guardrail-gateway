@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "guardrail-gateway"
+version = "0.1.0"
+description = "Policy-driven guardrails and sensitivity-based routing for a LiteLLM + OpenWebUI enterprise AI portal."
+readme = "README.md"
+requires-python = ">=3.12"
+license = { text = "MIT" }
+authors = [{ name = "Kaitlyn Bassford" }]
+dependencies = ["pydantic>=2.7,<3", "pyyaml>=6,<7"]
+
+[project.optional-dependencies]
+# litellm is provided by the proxy image at runtime; it is needed locally only
+# for type-checking and for exercising the real CustomGuardrail base class.
+proxy = ["litellm[proxy]==1.112.2"]
+dev = [
+  "litellm[proxy]==1.112.2",
+  "pytest>=8",
+  "pytest-asyncio>=0.24",
+  "pytest-cov>=5",
+  "mypy>=1.11",
+  "ruff>=0.6",
+  "types-PyYAML",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["gateway"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "D", "S", "RUF", "ANN"]
+ignore = [
+  "D203", "D213",
+  # LiteLLM/OpenWebUI payloads are duck-typed dicts and response objects; Any is the honest type.
+  "ANN401",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "D", "ANN"]
+"eval/**" = ["S101"]
+"openwebui/**" = ["D205"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["gateway", "eval", "openwebui", "tests"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["litellm.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-q"
