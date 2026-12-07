@@ -19,6 +19,7 @@ MB = 1_000_000
 
 PATHOLOGICAL = {
     "newlines": "\n" * MB,
+    "newlines_between_words": ("\n" * 499 + "a") * (MB // 500),
     "blank_lines_with_spaces": " \n" * (MB // 2),
     "decoration_run": "- " * (MB // 2),
     "banner_qualifier_tail": "CUI//A- " * (MB // 8),
@@ -32,9 +33,13 @@ PATHOLOGICAL = {
 
 
 def test_one_megabyte_of_newlines_scans_in_under_one_second() -> None:
-    start = time.perf_counter()
-    scan_text("\n" * MB)
-    assert time.perf_counter() - start < 1.0
+    text = "\n" * MB
+    timings = []
+    for _ in range(3):  # best of three: ignore a noisy neighbour, still catch O(n^2)
+        start = time.perf_counter()
+        scan_text(text)
+        timings.append(time.perf_counter() - start)
+    assert min(timings) < 1.0, timings
 
 
 @pytest.mark.parametrize("name", sorted(PATHOLOGICAL))
