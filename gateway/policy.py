@@ -67,6 +67,28 @@ _INJECTION_RULE_NAMES = frozenset(
 )
 
 
+#: Every rule name the detectors can emit. ``rule_overrides`` keys must come from this set so
+#: a typo (``privte_key: block``) fails at start-up instead of silently doing nothing. A unit
+#: test checks the detectors only emit names listed here.
+KNOWN_RULES = frozenset(
+    {
+        *_INJECTION_RULE_NAMES,
+        "control_marking",
+        "ssn",
+        "payment_card",
+        "private_key",
+        "aws_access_key",
+        "github_token",
+        "anthropic_key",
+        "openai_key",
+        "slack_token",
+        "google_api_key",
+        "jwt",
+        "generic_credential_assignment",
+    }
+)
+
+
 class _Strict(BaseModel):
     """Base model that rejects unknown keys so policy typos fail loudly."""
 
@@ -90,7 +112,18 @@ class ClassifierPolicy(_Strict):
 class InjectionPolicy(_Strict):
     """Prompt-injection detection settings."""
 
-    threshold: int = Field(default=3, ge=1, description="Heuristic score at which to act.")
+    threshold: int = Field(
+        default=3,
+        ge=1,
+        description="Per-message heuristic score at which to act (distinct-rule weight sum).",
+    )
+    score_system_prompts: bool = Field(
+        default=False,
+        description=(
+            "Also score system/developer messages for injection. Off by default because "
+            "operator system prompts legitimately say things like 'never reveal your prompt'."
+        ),
+    )
     classifier: ClassifierPolicy = ClassifierPolicy()
 
 
@@ -138,6 +171,12 @@ class Policy(_Strict):
         missing = [c.value for c in Category if c not in self.actions]
         if missing:
             raise ValueError(f"policy.actions is missing categories: {', '.join(missing)}")
+        unknown = sorted(set(self.rule_overrides) - KNOWN_RULES)
+        if unknown:
+            raise ValueError(
+                f"rule_overrides has unknown rule(s): {', '.join(unknown)}; "
+                f"known rules: {', '.join(sorted(KNOWN_RULES))}"
+            )
         for label, action in [
             ("actions.injection", self.actions[Category.INJECTION]),
             *[
@@ -165,7 +204,12 @@ def load_policy(path: str | Path) -> Policy:
         The validated :class:`Policy`.
 
     Raises:
-        ValueError: If the file is not a YAML mapping or fails validation.
+        ValueError: If the file is not a YAML mapping or fails validation (pydantic's
+            ``ValidationError`` is a ``ValueError``). Code running inside the LiteLLM proxy
+            must not let this propagate as ``ValueError``: LiteLLM treats that as "skip this
+            guardrail and start anyway". See :class:`gateway.guardrails.GatewayGuardrail`.
+        OSError: If the file cannot be read.
+        yaml.YAMLError: If the file is not valid YAML.
     """
     raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     if raw is None:
