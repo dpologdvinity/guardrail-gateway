@@ -120,7 +120,7 @@ services:
     restart: "no"
 
   open-webui:
-    image: ghcr.io/open-webui/open-webui:v0.13.5
+    image: ghcr.io/open-webui/open-webui:v0.14.3
     environment:
       # Chat traffic goes through the gateway: LiteLLM's OpenAI-compatible endpoint is the only
       # configured backend, and the direct Ollama connection is disabled. OpenWebUI holds a
