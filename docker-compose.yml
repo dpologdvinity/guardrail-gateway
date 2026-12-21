@@ -21,7 +21,7 @@ services:
     restart: unless-stopped
 
   ollama:
-    image: ollama/ollama:0.40.21
+    image: ollama/ollama:0.40.23
     volumes:
       - ollama-data:/root/.ollama
     healthcheck:
@@ -34,7 +34,7 @@ services:
   # One-shot init step: pulls the tiny local model, then exits. The tag must match
   # litellm/config.yaml (model: ollama_chat/qwen2.5:0.5b).
   ollama-pull:
-    image: ollama/ollama:0.40.21
+    image: ollama/ollama:0.40.23
     entrypoint: ["ollama", "pull", "qwen2.5:0.5b"]
     environment:
       OLLAMA_HOST: http://ollama:11434
