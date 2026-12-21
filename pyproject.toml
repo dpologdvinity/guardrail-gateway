@@ -15,9 +15,9 @@ dependencies = ["pydantic>=2.7,<3", "pyyaml>=6,<7"]
 [project.optional-dependencies]
 # litellm is provided by the proxy image at runtime; it is needed locally only
 # for type-checking and for exercising the real CustomGuardrail base class.
-proxy = ["litellm[proxy]==1.112.2"]
+proxy = ["litellm[proxy]==1.114.0"]
 dev = [
-  "litellm[proxy]==1.112.2",
+  "litellm[proxy]==1.114.0",
   "pytest>=8",
   "pytest-asyncio>=0.24",
   "pytest-cov>=5",
